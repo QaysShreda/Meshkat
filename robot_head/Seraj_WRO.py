@@ -9,11 +9,34 @@ import queue
 import threading
 import hashlib
 import subprocess
+import importlib
+import ctypes
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+BASE_DIR = SCRIPT_DIR.parent
+VENDORED_PORTAUDIO_DIR = SCRIPT_DIR / "vendor" / "portaudio" / "usr" / "lib" / "aarch64-linux-gnu"
+VENDORED_PORTAUDIO_LIB = VENDORED_PORTAUDIO_DIR / "libportaudio.so.2"
+if VENDORED_PORTAUDIO_DIR.exists():
+    existing_ld_path = os.environ.get("LD_LIBRARY_PATH", "")
+    os.environ["LD_LIBRARY_PATH"] = (
+        f"{VENDORED_PORTAUDIO_DIR}{':' + existing_ld_path if existing_ld_path else ''}"
+    )
+if VENDORED_PORTAUDIO_LIB.exists():
+    try:
+        ctypes.CDLL(str(VENDORED_PORTAUDIO_LIB), mode=ctypes.RTLD_GLOBAL)
+    except Exception:
+        pass
 
 import numpy as np
-import sounddevice as sd
+try:
+    import sounddevice as sd
+    SD_OK = True
+except Exception:
+    sd = None
+    SD_OK = False
 import tkinter as tk
 from tkinter import ttk, scrolledtext, messagebox
 
@@ -27,13 +50,38 @@ except Exception:
     PIL_TK_OK = False
 
 # --- Face tracking ---
-import cv2
-from picamera2 import Picamera2
-from adafruit_servokit import ServoKit
+try:
+    import cv2
+    CV2_OK = True
+except Exception:
+    cv2 = None
+    CV2_OK = False
+
+try:
+    from picamera2 import Picamera2
+    PICAM_OK = True
+except Exception:
+    Picamera2 = None
+    PICAM_OK = False
+
+try:
+    from adafruit_servokit import ServoKit
+    SERVO_KIT_OK = True
+except Exception:
+    ServoKit = None
+    SERVO_KIT_OK = False
 
 # --- OpenAI ---
-from openai import OpenAI
-from openai import OpenAIError, AuthenticationError, RateLimitError
+try:
+    from openai import OpenAI
+    from openai import OpenAIError, AuthenticationError, RateLimitError
+    OPENAI_OK = True
+except Exception:
+    OpenAI = None
+    OpenAIError = Exception
+    AuthenticationError = Exception
+    RateLimitError = Exception
+    OPENAI_OK = False
 
 # --- LED (gpiozero) ---
 try:
@@ -73,12 +121,20 @@ def show_text_for_tk(s: str) -> str:
     return shape_ar(s or "")
 
 
+def first_existing_path(*paths: Path) -> Path:
+    for path in paths:
+        if path.exists():
+            return path
+    return paths[0]
+
+
 # =========================
 # CONFIG: Voice/RAG
 # =========================
-MD_PATH = Path("moe_directory.md")
-CACHE_PATH = Path("moe_directory.embeddings_cache.json")
-API_KEY_TXT = Path("api_key.txt")
+MD_PATH = first_existing_path(BASE_DIR / "moe_directory.md", SCRIPT_DIR / "moe_directory.md")
+CACHE_PATH = first_existing_path(BASE_DIR / "moe_directory.embeddings_cache.json", SCRIPT_DIR / "moe_directory.embeddings_cache.json")
+API_KEY_TXT = BASE_DIR / "api_key.txt"
+API_KEY_FALLBACK_TXT = SCRIPT_DIR / "api_key.txt"
 
 EMBED_MODEL = "text-embedding-3-small"
 STT_MODEL = "gpt-4o-mini-transcribe"
@@ -244,14 +300,19 @@ LED_PIN = 16  # GPIO16 (Pin 36)  <-- change if you want
 # =========================
 # Paths (models folder)
 # =========================
-BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
+SCRIPT_MODELS_DIR = SCRIPT_DIR / "models"
 
-AGE_PROTO = str(MODELS_DIR / "deploy_age.prototxt")
-AGE_MODEL = str(MODELS_DIR / "age_net.caffemodel")
-GENDER_PROTO = str(MODELS_DIR / "deploy_gender.prototxt")
-GENDER_MODEL = str(MODELS_DIR / "gender_net.caffemodel")
-FACE_CASCADE_PATH = str(MODELS_DIR / "haarcascade_frontalface_alt.xml")
+AGE_PROTO = str(first_existing_path(MODELS_DIR / "deploy_age.prototxt", SCRIPT_MODELS_DIR / "deploy_age.prototxt"))
+AGE_MODEL = str(first_existing_path(MODELS_DIR / "age_net.caffemodel", SCRIPT_MODELS_DIR / "age_net.caffemodel"))
+GENDER_PROTO = str(first_existing_path(MODELS_DIR / "deploy_gender.prototxt", SCRIPT_MODELS_DIR / "deploy_gender.prototxt"))
+GENDER_MODEL = str(first_existing_path(MODELS_DIR / "gender_net.caffemodel", SCRIPT_MODELS_DIR / "gender_net.caffemodel"))
+FACE_CASCADE_PATH = str(first_existing_path(
+    MODELS_DIR / "haarcascade_frontalface_alt.xml",
+    SCRIPT_MODELS_DIR / "haarcascade_frontalface_alt.xml",
+    SCRIPT_DIR / "haarcascade_frontalface_alt.xml",
+    SCRIPT_DIR / "haarcascade_frontalface_default.xml",
+))
 
 
 # =========================
@@ -319,12 +380,15 @@ def save_binary_response(resp, out_path: str):
         f.write(data)
 
 def play_wav(path: str):
-    try:
-        audio_out, sr = read_wav_to_float32(path)
-        sd.play(audio_out, sr)
-        sd.wait()
-    except Exception:
-        subprocess.run(["aplay", "-q", path], check=False)
+    if SD_OK and sd is not None:
+        try:
+            audio_out, sr = read_wav_to_float32(path)
+            sd.play(audio_out, sr)
+            sd.wait()
+            return
+        except Exception:
+            pass
+    subprocess.run(["aplay", "-q", path], check=False)
 
 
 # =========================
@@ -350,12 +414,12 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     denom = (np.linalg.norm(a) * np.linalg.norm(b)) + 1e-12
     return float(np.dot(a, b) / denom)
 
-def get_embeddings(client: OpenAI, texts: list[str]) -> np.ndarray:
+def get_embeddings(client: Any, texts: list[str]) -> np.ndarray:
     resp = client.embeddings.create(model=EMBED_MODEL, input=texts)
     vecs = [np.array(item.embedding, dtype=np.float32) for item in resp.data]
     return np.vstack(vecs)
 
-def load_or_build_index(client: OpenAI):
+def load_or_build_index(client: Any):
     if not MD_PATH.exists():
         raise FileNotFoundError(str(MD_PATH.resolve()))
 
@@ -393,7 +457,7 @@ def retrieve_context(question: str, chunks: list[str], embeddings: np.ndarray, q
     best_idx = np.argsort(sims)[::-1][:top_k]
     return [chunks[i] for i in best_idx]
 
-def build_answer(client: OpenAI, question: str, chunks: list[str], embeddings: np.ndarray) -> str:
+def build_answer(client: Any, question: str, chunks: list[str], embeddings: np.ndarray) -> str:
     q_vec = get_embeddings(client, [question])[0]
     top_chunks = retrieve_context(question, chunks, embeddings, q_vec, TOP_K)
     context_block = "\n\n---\n\n".join(top_chunks)
@@ -428,12 +492,25 @@ class RobotHeadTracker:
         self.state = state
         self.lock = state_lock
 
+        if not CV2_OK or not hasattr(cv2, "CascadeClassifier"):
+            cv2_version = getattr(cv2, "__version__", "unknown") if cv2 is not None else "not installed"
+            raise RuntimeError(
+                "OpenCV face detection is unavailable. "
+                f"Installed cv2 version: {cv2_version}. "
+                "Install a stable OpenCV 4.x package, for example: "
+                "/usr/bin/python -m pip install --user 'opencv-python<5'"
+            )
         self.face_cascade = cv2.CascadeClassifier(FACE_CASCADE_PATH)
         if self.face_cascade.empty():
             raise RuntimeError(f"Failed to load cascade: {FACE_CASCADE_PATH}")
 
-        self.age_net = cv2.dnn.readNetFromCaffe(AGE_PROTO, AGE_MODEL)
-        self.gender_net = cv2.dnn.readNetFromCaffe(GENDER_PROTO, GENDER_MODEL)
+        self.age_gender_enabled = all(Path(path).exists() for path in (AGE_PROTO, AGE_MODEL, GENDER_PROTO, GENDER_MODEL))
+        if self.age_gender_enabled:
+            self.age_net = cv2.dnn.readNetFromCaffe(AGE_PROTO, AGE_MODEL)
+            self.gender_net = cv2.dnn.readNetFromCaffe(GENDER_PROTO, GENDER_MODEL)
+        else:
+            self.age_net = None
+            self.gender_net = None
         self.AGE_BUCKETS = ['(0-2)','(4-6)','(8-12)','(15-20)','(25-32)','(38-43)','(48-53)','(60-100)']
         self.GENDER_LIST = ['Male','Female']
         self.MEAN = (78.4263377603, 87.7689143744, 114.895847746)
@@ -535,6 +612,8 @@ class RobotHeadTracker:
         return x1, y1, x2, y2
 
     def predict_age_gender(self, face_bgr: np.ndarray):
+        if not self.age_gender_enabled:
+            return "Face", ""
         blob = cv2.dnn.blobFromImage(face_bgr, 1.0, (227, 227), self.MEAN, swapRB=False)
         self.gender_net.setInput(blob)
         gender = self.GENDER_LIST[int(self.gender_net.forward()[0].argmax())]
@@ -660,7 +739,7 @@ class RobotHeadTracker:
                         if face_crop_rgb.size != 0:
                             face_crop_bgr = cv2.cvtColor(face_crop_rgb, cv2.COLOR_RGB2BGR)
                             g, a = self.predict_age_gender(face_crop_bgr)
-                            label = f"{g}, {a}"
+                            label = f"{g}, {a}" if a else g
                             self.last_label = label
 
                     # Draw overlays
@@ -730,6 +809,7 @@ class MoEVoiceReceptionistApp:
         self.recording = False
         self.frames = []
         self.stream = None
+        self.record_sample_rate = SAMPLE_RATE
         self.stream_lock = threading.Lock()
 
         self.status = tk.StringVar(value=show_text_for_tk(UI["ready"]))
@@ -1084,10 +1164,11 @@ class MoEVoiceReceptionistApp:
 
     # ---------- API key / KB ----------
     def _load_api_key(self) -> str:
-        if API_KEY_TXT.exists():
-            key = API_KEY_TXT.read_text(encoding="utf-8").strip()
-            if key:
-                return key
+        for key_path in (API_KEY_TXT, API_KEY_FALLBACK_TXT):
+            if key_path.exists():
+                key = key_path.read_text(encoding="utf-8").strip()
+                if key:
+                    return key
         key = os.getenv("OPENAI_API_KEY", "").strip()
         if key:
             return key
@@ -1119,15 +1200,35 @@ class MoEVoiceReceptionistApp:
             return
         if self.recording:
             return
+        if not SD_OK or sd is None:
+            self.set_status("Microphone error.")
+            self.show_error(
+                "Microphone error",
+                "Sounddevice could not load PortAudio. Start the app with robot_head/run_last3.sh "
+                "or install libportaudio2.",
+            )
+            return
 
         try:
-            _ = sd.query_devices(sd.default.device, "input")
+            input_device = sd.query_devices(kind="input")
+            device_sample_rate = int(round(float(input_device["default_samplerate"])))
+            if device_sample_rate <= 0:
+                device_sample_rate = SAMPLE_RATE
+
+            sd.check_input_settings(
+                device=input_device["index"],
+                channels=CHANNELS,
+                dtype="float32",
+                samplerate=device_sample_rate,
+            )
 
             with self.stream_lock:
                 self.frames = []
+                self.record_sample_rate = device_sample_rate
                 self.recording = True
                 self.stream = sd.InputStream(
-                    samplerate=SAMPLE_RATE,
+                    device=input_device["index"],
+                    samplerate=self.record_sample_rate,
                     channels=CHANNELS,
                     dtype="float32",
                     callback=self._audio_callback,
@@ -1173,11 +1274,12 @@ class MoEVoiceReceptionistApp:
             if idx.size > 0:
                 audio = audio[idx[0]: idx[-1] + 1]
 
-            if audio.size < int(0.2 * SAMPLE_RATE):
+            sample_rate = self.record_sample_rate
+            if audio.size < int(0.2 * sample_rate):
                 self.set_status(UI["short_audio"])
                 return
 
-            write_wav_int16(TEMP_IN_WAV, audio, SAMPLE_RATE)
+            write_wav_int16(TEMP_IN_WAV, audio, sample_rate)
 
             self.set_status(UI["transcribing"])
             with open(TEMP_IN_WAV, "rb") as f:
