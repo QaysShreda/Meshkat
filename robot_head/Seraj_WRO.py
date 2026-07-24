@@ -15,6 +15,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from seraj_dialogue import BusyState, Intent, SerajDialogueOrchestrator
+    from seraj_dialogue.debug import (
+        debug_print_dialogue_decision,
+        debug_print_rag_source,
+        debug_print_rag_routing,
+        debug_print_retrieved_context,
+        debug_print_runtime_sources,
+    )
+    DIALOGUE_OK = True
+    DIALOGUE_IMPORT_ERROR = None
+except Exception as exc:
+    BusyState = None
+    Intent = None
+    SerajDialogueOrchestrator = None
+    debug_print_dialogue_decision = None
+    debug_print_rag_source = None
+    debug_print_rag_routing = None
+    debug_print_retrieved_context = None
+    debug_print_runtime_sources = None
+    DIALOGUE_OK = False
+    DIALOGUE_IMPORT_ERROR = exc
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 BASE_DIR = SCRIPT_DIR.parent
 VENDORED_PORTAUDIO_DIR = SCRIPT_DIR / "vendor" / "portaudio" / "usr" / "lib" / "aarch64-linux-gnu"
@@ -131,8 +154,9 @@ def first_existing_path(*paths: Path) -> Path:
 # =========================
 # CONFIG: Voice/RAG
 # =========================
-MD_PATH = first_existing_path(BASE_DIR / "moe_directory.md", SCRIPT_DIR / "moe_directory.md")
-CACHE_PATH = first_existing_path(BASE_DIR / "moe_directory.embeddings_cache.json", SCRIPT_DIR / "moe_directory.embeddings_cache.json")
+KNOWLEDGE_DIR = SCRIPT_DIR / "knowledge_base"
+ARTIFACTS_MD_PATH = KNOWLEDGE_DIR / "artifacts.md"
+MUSEUM_MD_PATH = KNOWLEDGE_DIR / "museum.md"
 API_KEY_TXT = BASE_DIR / "api_key.txt"
 API_KEY_FALLBACK_TXT = SCRIPT_DIR / "api_key.txt"
 
@@ -146,12 +170,12 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 TOP_K = 4
 
-TEMP_IN_WAV = "visitor.wav"
-TEMP_OUT_WAV = "reply.wav"
+TEMP_IN_WAV = str(SCRIPT_DIR / "visitor.wav")
+TEMP_OUT_WAV = str(SCRIPT_DIR / "reply.wav")
 
 UI = {
-    "title": "MoE Voice Receptionist + Robot Head (Eyes First)",
-    "header": "MoE Voice Receptionist + Robot Head (Eyes First)",
+    "title": "Seraj Museum Guide",
+    "header": "سِراج | Seraj Museum Guide",
     "notice": "Notice: Voice output is AI-generated.",
     "kb_not_loaded": "Knowledge base: not loaded yet",
     "ready": "Ready ✅",
@@ -419,52 +443,142 @@ def get_embeddings(client: Any, texts: list[str]) -> np.ndarray:
     vecs = [np.array(item.embedding, dtype=np.float32) for item in resp.data]
     return np.vstack(vecs)
 
-def load_or_build_index(client: Any):
-    if not MD_PATH.exists():
-        raise FileNotFoundError(str(MD_PATH.resolve()))
+def cache_path_for(md_path: Path) -> Path:
+    return md_path.with_suffix(".embeddings_cache.json")
 
-    md_text = MD_PATH.read_text(encoding="utf-8")
+
+def load_or_build_index(client: Any, md_path: Path):
+    md_path = Path(md_path).resolve()
+    cache_path = cache_path_for(md_path)
+    if not md_path.exists():
+        raise FileNotFoundError(str(md_path))
+
+    md_text = md_path.read_text(encoding="utf-8")
     chunks = split_markdown_to_chunks(md_text)
-    md_hash = file_sha256(MD_PATH)
+    md_hash = file_sha256(md_path)
 
-    if CACHE_PATH.exists():
+    if cache_path.exists():
         try:
-            raw = CACHE_PATH.read_text(encoding="utf-8").strip()
+            raw = cache_path.read_text(encoding="utf-8").strip()
             if raw:
                 cache = json.loads(raw)
-                if cache.get("md_hash") == md_hash and cache.get("embed_model") == EMBED_MODEL:
+                if (
+                    cache.get("md_hash") == md_hash
+                    and cache.get("embed_model") == EMBED_MODEL
+                    and cache.get("source_path") == str(md_path)
+                ):
                     embeddings = np.array(cache["embeddings"], dtype=np.float32)
                     cached_chunks = cache["chunks"]
                     return cached_chunks, embeddings
         except Exception:
-            try:
-                CACHE_PATH.unlink()
-            except Exception:
-                pass
+            pass
 
     embeddings = get_embeddings(client, chunks)
     cache = {
+        "source_path": str(md_path),
         "md_hash": md_hash,
         "embed_model": EMBED_MODEL,
         "chunks": chunks,
         "embeddings": embeddings.tolist(),
     }
-    CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
     return chunks, embeddings
 
 def retrieve_context(question: str, chunks: list[str], embeddings: np.ndarray, q_vec: np.ndarray, top_k: int = TOP_K):
+    return [
+        item["text"]
+        for item in retrieve_context_with_metadata(
+            question, chunks, embeddings, q_vec, source_path=None, top_k=top_k
+        )
+    ]
+
+
+def retrieve_context_with_metadata(
+    question: str,
+    chunks: list[str],
+    embeddings: np.ndarray,
+    q_vec: np.ndarray,
+    source_path: Path | None,
+    top_k: int = TOP_K,
+):
     sims = [cosine_sim(q_vec, embeddings[i]) for i in range(len(chunks))]
     best_idx = np.argsort(sims)[::-1][:top_k]
-    return [chunks[i] for i in best_idx]
+    source_name = Path(source_path).name if source_path else "unknown"
+    results = []
+    for index in best_idx:
+        chunk = chunks[int(index)]
+        heading_match = re.search(r"(?m)^#{1,3}\s+(.+?)\s*$", chunk)
+        results.append({
+            "text": chunk,
+            "score": sims[int(index)],
+            "source": source_name,
+            "heading": heading_match.group(1) if heading_match else "(no heading)",
+        })
+    return results
 
-def build_answer(client: Any, question: str, chunks: list[str], embeddings: np.ndarray) -> str:
+
+def cache_matches_source(source_path: Path) -> tuple[Path, bool]:
+    source = Path(source_path).resolve()
+    cache_path = cache_path_for(source)
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        matches = (
+            cache.get("source_path") == str(source)
+            and cache.get("md_hash") == file_sha256(source)
+            and cache.get("embed_model") == EMBED_MODEL
+        )
+        return cache_path, bool(matches)
+    except Exception:
+        return cache_path, False
+
+def build_answer(
+    client: Any,
+    question: str,
+    chunks: list[str],
+    embeddings: np.ndarray,
+    profile_summary: dict[str, Any] | None = None,
+    source_path: Path | None = None,
+    dialogue_result=None,
+) -> str:
     q_vec = get_embeddings(client, [question])[0]
-    top_chunks = retrieve_context(question, chunks, embeddings, q_vec, TOP_K)
+    retrieved = retrieve_context_with_metadata(
+        question, chunks, embeddings, q_vec, source_path, TOP_K
+    )
+    top_chunks = [item["text"] for item in retrieved]
+    if source_path is not None and dialogue_result is not None:
+        actual_source = Path(source_path).resolve()
+        cache_path, cache_hash_matches = cache_matches_source(actual_source)
+        debug_print_rag_source(
+            requested_source=Path(dialogue_result.target_file),
+            actual_source=actual_source,
+            cache_source=str(cache_path),
+            cache_hash_matches_source=cache_hash_matches,
+            retrieved_chunks=retrieved,
+        )
+        debug_print_retrieved_context(retrieved)
+        expected_name = (
+            "museum.md"
+            if dialogue_result.intent in (Intent.SERAJ_IDENTITY, Intent.MUSEUM_GENERAL)
+            else "artifacts.md"
+            if dialogue_result.intent == Intent.ARTIFACT
+            else None
+        )
+        if expected_name and actual_source.name != expected_name:
+            return f"RAG SOURCE MISMATCH: expected {expected_name}, loaded {actual_source.name}"
+        if (
+            dialogue_result.intent == Intent.MUSEUM_GENERAL
+            and dialogue_result.resolved_detail == "museum_sections"
+            and not any(
+                any(term in item["text"] for term in ("أقسام", "اقسام", "المجموعات", "collection.", "museum.sections"))
+                for item in retrieved
+            )
+        ):
+            return "MUSEUM SECTIONS RETRIEVAL FAILED"
     context_block = "\n\n---\n\n".join(top_chunks)
 
     system_rules = (
-        "You are an official receptionist for the Ministry of Education building.\n"
-        "Task: give directions based ONLY on the provided context.\n"
+        "You are Seraj, the intelligent guide for Birzeit University Museum.\n"
+        "Task: answer the visitor based ONLY on the provided context.\n"
         "Rules:\n"
         "- Use only the context.\n"
         "- Do not invent.\n"
@@ -476,6 +590,7 @@ def build_answer(client: Any, question: str, chunks: list[str], embeddings: np.n
     prompt = (
         f"{system_rules}\n"
         f"CONTEXT:\n{context_block}\n\n"
+        f"VISITOR PREFERENCES: {json.dumps(profile_summary or {}, ensure_ascii=False)}\n"
         f"VISITOR QUESTION: {question}\n"
         f"ANSWER:"
     )
@@ -792,7 +907,7 @@ class RobotHeadTracker:
 # =========================
 # Tkinter App
 # =========================
-class MoEVoiceReceptionistApp:
+class SerajMuseumGuideApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(show_text_for_tk(UI["title"]))
@@ -805,6 +920,19 @@ class MoEVoiceReceptionistApp:
 
         self.chunks = None
         self.embeddings = None
+        self._kb_indexes = {}
+        self._kb_index_lock = threading.Lock()
+
+        self.dialogue = None
+        self.active_session_id = None
+        if DIALOGUE_OK:
+            try:
+                self.dialogue = SerajDialogueOrchestrator(SCRIPT_DIR)
+                debug_print_runtime_sources(self.dialogue)
+            except Exception as exc:
+                print(f"Seraj dialogue initialization failed: {exc}")
+        elif DIALOGUE_IMPORT_ERROR is not None:
+            print(f"Seraj dialogue import failed: {DIALOGUE_IMPORT_ERROR}")
 
         self.recording = False
         self.frames = []
@@ -850,6 +978,7 @@ class MoEVoiceReceptionistApp:
 
         self._tk_image = None
         self._update_video_panel()
+        self._poll_dialogue_inactivity()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -877,6 +1006,21 @@ class MoEVoiceReceptionistApp:
         except queue.Empty:
             pass
         self.root.after(40, self._poll_ui_queue)
+
+    def _poll_dialogue_inactivity(self):
+        if self.dialogue is not None and self.active_session_id:
+            try:
+                action = self.dialogue.check_inactivity(self.active_session_id)
+                if action and action.action == "WARN_INACTIVITY":
+                    self._insert_text(self.txt_answer, action.message or "")
+                elif action and action.action == "END_SESSION":
+                    self.active_session_id = None
+                    self.set_status(UI["ready"])
+            except KeyError:
+                self.active_session_id = None
+            except Exception as exc:
+                print(f"Seraj dialogue inactivity check failed: {exc}")
+        self.root.after(1000, self._poll_dialogue_inactivity)
 
     def set_status(self, msg: str):
         self.ui(self.status.set, show_text_for_tk(msg))
@@ -929,6 +1073,12 @@ class MoEVoiceReceptionistApp:
 
     # ---------- Close ----------
     def on_close(self):
+        if self.dialogue is not None and self.active_session_id:
+            try:
+                self.dialogue.end_session(self.active_session_id, "application_shutdown")
+            except Exception as exc:
+                print(f"Seraj dialogue shutdown warning: {exc}")
+            self.active_session_id = None
         self.stop_mouth()
         self._set_led(False)
         try:
@@ -1177,13 +1327,67 @@ class MoEVoiceReceptionistApp:
     def _load_kb_worker(self):
         try:
             self.set_kb_status(UI["kb_loading"])
-            chunks, embeddings = load_or_build_index(self.client)
+            chunks, embeddings = load_or_build_index(self.client, ARTIFACTS_MD_PATH)
             self.chunks = chunks
             self.embeddings = embeddings
+            with self._kb_index_lock:
+                self._kb_indexes[str(ARTIFACTS_MD_PATH.resolve())] = (chunks, embeddings)
             self.set_kb_status(f"{UI['kb_ready']} ({len(chunks)})")
         except Exception as e:
             self.set_kb_status(UI["kb_failed"])
             self.show_error("Error", str(e))
+
+    def _get_kb_index(self, target_file: Path | None, intent):
+        if target_file is None:
+            raise ValueError("RAG routing requires an explicitly classified knowledge source")
+        target = Path(target_file).resolve()
+        allowed = {ARTIFACTS_MD_PATH.resolve(), MUSEUM_MD_PATH.resolve()}
+        if target not in allowed:
+            raise ValueError(f"Dialogue selected an unsupported knowledge source: {target}")
+        debug_print_rag_routing(
+            intent=intent,
+            requested_source=Path(target_file),
+            actual_source=target,
+            cache_file=cache_path_for(target),
+        )
+        key = str(target)
+        with self._kb_index_lock:
+            cached = self._kb_indexes.get(key)
+        if cached is not None:
+            return cached
+        loaded = load_or_build_index(self.client, target)
+        with self._kb_index_lock:
+            self._kb_indexes[key] = loaded
+        return loaded
+
+    def _process_dialogue_turn(self, transcript: str):
+        if self.dialogue is None:
+            return None
+        if not self.active_session_id:
+            self.active_session_id = self.dialogue.start_session().session_id
+        return self.dialogue.process_turn(self.active_session_id, transcript)
+
+    def _speak_response(self, text: str):
+        if self.dialogue is not None and self.active_session_id:
+            self.dialogue.set_busy_state(self.active_session_id, BusyState.SPEAKING)
+        self.set_status(UI["speaking"])
+        tts_resp = self.client.audio.speech.create(
+            model=TTS_MODEL,
+            voice=VOICE,
+            input=text,
+            response_format="wav",
+            instructions="Speak clearly as Seraj, a professional museum guide."
+        )
+        save_binary_response(tts_resp, TEMP_OUT_WAV)
+        if self.dialogue is not None and self.active_session_id:
+            self.dialogue.set_busy_state(self.active_session_id, BusyState.PLAYBACK)
+        self.start_mouth()
+        try:
+            play_wav(TEMP_OUT_WAV)
+        finally:
+            self.stop_mouth()
+            if self.dialogue is not None and self.active_session_id:
+                self.dialogue.mark_system_response_complete(self.active_session_id)
 
     # ---------- Recording ----------
     def _audio_callback(self, indata, frames, time_info, status):
@@ -1234,6 +1438,8 @@ class MoEVoiceReceptionistApp:
                     callback=self._audio_callback,
                 )
                 self.stream.start()
+            if self.dialogue is not None and self.active_session_id:
+                self.dialogue.set_busy_state(self.active_session_id, BusyState.LISTENING)
 
             self.btn_start.config(state="disabled")
             self.btn_stop.config(state="normal")
@@ -1297,8 +1503,37 @@ class MoEVoiceReceptionistApp:
                 self.set_status(UI["no_transcript"])
                 return
 
+            dialogue_result = self._process_dialogue_turn(transcript)
+            if dialogue_result is None:
+                diagnostic = "تعذر تشغيل نظام الحوار. يرجى توضيح طلبك."
+                self.ui(self._insert_text, self.txt_answer, diagnostic)
+                self.set_status("Dialogue routing unavailable.")
+                return
+            debug_print_dialogue_decision(dialogue_result)
+            if dialogue_result is not None and dialogue_result.session_should_end:
+                farewell = dialogue_result.farewell_message or "شكرا لزيارتك. إلى اللقاء!"
+                self.ui(self._insert_text, self.txt_answer, farewell)
+                self.active_session_id = None
+                self._speak_response(farewell)
+                self.set_status(UI["ready"])
+                return
+            if dialogue_result is not None and dialogue_result.clarification_needed:
+                clarification = dialogue_result.clarification_question or "هل يمكنك توضيح سؤالك؟"
+                self.ui(self._insert_text, self.txt_answer, clarification)
+                self._speak_response(clarification)
+                self.set_status(UI["ready"])
+                return
+
             self.set_status(UI["answering"])
-            answer = build_answer(self.client, transcript, self.chunks, self.embeddings)
+            target_file = dialogue_result.target_file
+            profile_summary = dialogue_result.profile_summary
+            chunks, embeddings = self._get_kb_index(target_file, dialogue_result.intent)
+            answer = build_answer(
+                self.client, transcript, chunks, embeddings,
+                profile_summary=profile_summary,
+                source_path=target_file,
+                dialogue_result=dialogue_result,
+            )
             self.ui(self._insert_text, self.txt_answer, answer if answer else UI["no_answer"])
             if not answer:
                 self.set_status(UI["no_answer"])
@@ -1307,22 +1542,7 @@ class MoEVoiceReceptionistApp:
             with self.head_lock:
                 self.head_state.force_center = True
 
-            self.set_status(UI["speaking"])
-
-            tts_resp = self.client.audio.speech.create(
-                model=TTS_MODEL,
-                voice=VOICE,
-                input=answer,
-                response_format="wav",
-                instructions="Speak clearly in a professional government receptionist style."
-            )
-            save_binary_response(tts_resp, TEMP_OUT_WAV)
-
-            self.start_mouth()
-            try:
-                play_wav(TEMP_OUT_WAV)
-            finally:
-                self.stop_mouth()
+            self._speak_response(answer)
 
             self.set_status(UI["ready"])
 
@@ -1339,6 +1559,13 @@ class MoEVoiceReceptionistApp:
             self.set_status("Unexpected error.")
             self.show_error("Error", str(e))
         finally:
+            if self.dialogue is not None and self.active_session_id:
+                try:
+                    self.dialogue.mark_system_response_complete(self.active_session_id)
+                except KeyError:
+                    self.active_session_id = None
+                except Exception as exc:
+                    print(f"Seraj dialogue completion warning: {exc}")
             # allow auto distance stop to trigger again
             self._auto_busy = False
 
@@ -1354,18 +1581,61 @@ class MoEVoiceReceptionistApp:
         def worker():
             try:
                 self.set_status(UI["answering"])
-                ans = build_answer(self.client, q, self.chunks, self.embeddings)
                 self.ui(self._insert_text, self.txt_transcript, q)
+                dialogue_result = self._process_dialogue_turn(q)
+                if dialogue_result is None:
+                    self.ui(
+                        self._insert_text,
+                        self.txt_answer,
+                        "تعذر تشغيل نظام الحوار. يرجى توضيح طلبك.",
+                    )
+                    return
+                debug_print_dialogue_decision(dialogue_result)
+                if dialogue_result.session_should_end:
+                    self.active_session_id = None
+                    self.ui(
+                        self._insert_text,
+                        self.txt_answer,
+                        dialogue_result.farewell_message or "شكرا لزيارتك. إلى اللقاء!",
+                    )
+                    return
+                if dialogue_result.clarification_needed:
+                    self.ui(
+                        self._insert_text,
+                        self.txt_answer,
+                        dialogue_result.clarification_question or "هل يمكنك توضيح سؤالك؟",
+                    )
+                    return
+                chunks, embeddings = self._get_kb_index(
+                    dialogue_result.target_file, dialogue_result.intent
+                )
+                ans = build_answer(
+                    self.client,
+                    q,
+                    chunks,
+                    embeddings,
+                    profile_summary=dialogue_result.profile_summary,
+                    source_path=dialogue_result.target_file,
+                    dialogue_result=dialogue_result,
+                )
                 self.ui(self._insert_text, self.txt_answer, ans if ans else UI["no_answer"])
                 self.set_status(UI["ready"])
             except Exception as e:
                 self.set_status("Error.")
                 self.show_error("Error", str(e))
+            finally:
+                if self.dialogue is not None and self.active_session_id:
+                    try:
+                        self.dialogue.mark_system_response_complete(self.active_session_id)
+                    except KeyError:
+                        self.active_session_id = None
+                    except Exception as exc:
+                        print(f"Seraj text dialogue completion warning: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
 
     
 if __name__ == "__main__":
     root = tk.Tk()
-    app = MoEVoiceReceptionistApp(root)
+    app = SerajMuseumGuideApp(root)
     root.mainloop()

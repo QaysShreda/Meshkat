@@ -1,2 +1,7 @@
 *.embeddings_cache.json
 robot_head/api_key.txt
+robot_head/runtime/temp_profiles/*.json
+robot_head/runtime/temp_profiles/*.tmp
+robot_head/.dialogue-test-venv/
+__pycache__/
+.pytest_cache/
